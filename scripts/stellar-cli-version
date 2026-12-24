@@ -1,0 +1,11 @@
+# Pinned Stellar CLI used for generated bindings and deployment verification.
+#
+# Generator output is only comparable across runs of the *same* CLI version, so
+# the CI bindings check (issue #121) and scripts/check-generated-bindings.sh
+# both read this file. Bumping it is an intentional change: update the version
+# and checksum, regenerate the bindings with the new CLI, and commit both.
+version=28.1.0
+# sha256 of the Linux release tarballs (CI uses x86_64; the devcontainer also
+# supports aarch64 on Apple Silicon).
+linux-x86_64-sha256=c1680deee94301d33ada7a17f98411e642a4248c727afbd2e43050d345746462
+linux-aarch64-sha256=b1e6ab53b0dd673400110fbd665a525cd0a969449943a2990a782f20cc7abe98

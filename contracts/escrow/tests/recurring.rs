@@ -1,0 +1,922 @@
+// Phase E5 tests — recurring escrows funded through token allowances
+// (issue #115, ADR 0015). Per AGENTS.md hard rule 2: contract logic
+// changes need tests here before merge.
+
+use docforum_escrow::{
+    DataKey, EscrowContract, EscrowContractClient, EscrowStatus, ESCROW_EXTEND_TO,
+};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger as _, MockAuth, MockAuthInvoke},
+    token::{StellarAssetClient, TokenClient},
+    Address, Env, IntoVal, String, Vec,
+};
+
+#[path = "common/auth.rs"]
+mod auth;
+
+const AMOUNT: i128 = 100;
+const PERIOD: u64 = 1_000;
+const TOTAL_PERIODS: u32 = 3;
+const FIRST_DUE: u64 = 10_000;
+
+fn setup<'a>(env: &Env) -> (Address, TokenClient<'a>, StellarAssetClient<'a>) {
+    let admin = Address::generate(env);
+    let contract_id = env.register_stellar_asset_contract_v2(admin);
+    let token = TokenClient::new(env, &contract_id.address());
+    let asset = StellarAssetClient::new(env, &contract_id.address());
+    (contract_id.address(), token, asset)
+}
+
+fn deploy(env: &Env) -> Address {
+    env.register(
+        EscrowContract,
+        (Vec::<Address>::new(env), Address::generate(env)),
+    )
+}
+
+fn create_schedule(
+    client: &EscrowContractClient,
+    env: &Env,
+    payer: &Address,
+    payee: &Address,
+    token: &Address,
+    releaser: &Address,
+) -> u64 {
+    client.create_schedule(
+        payer,
+        payee,
+        token,
+        &AMOUNT,
+        &String::from_str(env, "subscription-1"),
+        releaser,
+        &None,
+        &PERIOD,
+        &TOTAL_PERIODS,
+        &FIRST_DUE,
+    )
+}
+
+#[test]
+fn create_schedule_stores_the_schedule() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, _asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+
+    assert_eq!(schedule_id, 0);
+    let schedule = client.get_schedule(&schedule_id);
+    assert_eq!(schedule.payer, payer);
+    assert_eq!(schedule.payee, payee);
+    assert_eq!(schedule.token, token_id);
+    assert_eq!(schedule.amount, AMOUNT);
+    assert_eq!(schedule.period_seconds, PERIOD);
+    assert_eq!(schedule.total_periods, TOTAL_PERIODS);
+    assert_eq!(schedule.periods_funded, 0);
+    assert_eq!(schedule.next_due, FIRST_DUE);
+    assert!(!schedule.cancelled);
+    assert!(client.try_get_schedule(&999).is_err());
+}
+
+#[test]
+fn create_schedule_rejects_invalid_terms() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, _asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let condition_ref = String::from_str(&env, "subscription-1");
+
+    assert_eq!(
+        client.try_create_schedule(
+            &payer,
+            &payee,
+            &token_id,
+            &0,
+            &condition_ref,
+            &releaser,
+            &None,
+            &PERIOD,
+            &TOTAL_PERIODS,
+            &FIRST_DUE,
+        ),
+        Err(Ok(docforum_escrow::Error::InvalidAmount))
+    );
+    assert_eq!(
+        client.try_create_schedule(
+            &payer,
+            &payee,
+            &token_id,
+            &AMOUNT,
+            &condition_ref,
+            &releaser,
+            &None,
+            &0,
+            &TOTAL_PERIODS,
+            &FIRST_DUE,
+        ),
+        Err(Ok(docforum_escrow::Error::InvalidSchedule))
+    );
+    assert_eq!(
+        client.try_create_schedule(
+            &payer,
+            &payee,
+            &token_id,
+            &AMOUNT,
+            &condition_ref,
+            &releaser,
+            &None,
+            &PERIOD,
+            &0,
+            &FIRST_DUE,
+        ),
+        Err(Ok(docforum_escrow::Error::InvalidSchedule))
+    );
+    let too_long_ref = String::from_str(&env, &"a".repeat(65));
+    assert_eq!(
+        client.try_create_schedule(
+            &payer,
+            &payee,
+            &token_id,
+            &AMOUNT,
+            &too_long_ref,
+            &releaser,
+            &None,
+            &PERIOD,
+            &TOTAL_PERIODS,
+            &FIRST_DUE,
+        ),
+        Err(Ok(docforum_escrow::Error::ConditionRefTooLong))
+    );
+}
+
+#[test]
+fn create_schedule_requires_payer_auth() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    env.set_auths(&[]);
+
+    assert!(client
+        .try_create_schedule(
+            &payer,
+            &payee,
+            &token_id,
+            &AMOUNT,
+            &String::from_str(&env, "subscription-1"),
+            &releaser,
+            &None,
+            &PERIOD,
+            &TOTAL_PERIODS,
+            &FIRST_DUE,
+        )
+        .is_err());
+}
+
+#[test]
+fn fund_next_creates_one_normal_escrow_per_period() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    env.ledger().set_timestamp(FIRST_DUE);
+
+    let escrow_id = client.fund_next(&schedule_id);
+
+    assert_eq!(escrow_id, 0);
+    let escrow = client.get_escrow(&escrow_id);
+    assert_eq!(escrow.payer, payer);
+    assert_eq!(escrow.payee, payee);
+    assert_eq!(escrow.token, token_id);
+    assert_eq!(escrow.amount, AMOUNT);
+    assert_eq!(escrow.status, EscrowStatus::Funded);
+    assert_eq!(token.balance(&payer), 1_000 - AMOUNT);
+    assert_eq!(token.balance(&contract_id), AMOUNT);
+    let schedule = client.get_schedule(&schedule_id);
+    assert_eq!(schedule.periods_funded, 1);
+    assert_eq!(schedule.next_due, FIRST_DUE + PERIOD);
+}
+
+#[test]
+fn fund_next_rejects_an_early_trigger() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    env.ledger().set_timestamp(FIRST_DUE - 1);
+
+    assert_eq!(
+        client.try_fund_next(&schedule_id),
+        Err(Ok(docforum_escrow::Error::ScheduleTooEarly))
+    );
+    assert_eq!(token.balance(&payer), 1_000);
+    assert_eq!(token.balance(&contract_id), 0);
+    assert_eq!(client.get_schedule(&schedule_id).periods_funded, 0);
+}
+
+#[test]
+fn fund_next_stops_when_the_allowance_runs_out() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &AMOUNT,
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    env.ledger().set_timestamp(FIRST_DUE);
+    assert_eq!(client.fund_next(&schedule_id), 0);
+
+    env.ledger().set_timestamp(FIRST_DUE + PERIOD);
+    assert_eq!(
+        client.try_fund_next(&schedule_id),
+        Err(Ok(docforum_escrow::Error::AllowanceExhausted))
+    );
+    assert_eq!(client.get_schedule(&schedule_id).periods_funded, 1);
+}
+
+#[test]
+fn fund_next_respects_allowance_expiration() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let now_seq = env.ledger().get().sequence_number;
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(now_seq + 5),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    env.ledger().set_timestamp(FIRST_DUE);
+    assert_eq!(client.fund_next(&schedule_id), 0);
+
+    env.ledger().set_sequence_number(now_seq + 6);
+    env.ledger().set_timestamp(FIRST_DUE + PERIOD);
+    assert_eq!(
+        client.try_fund_next(&schedule_id),
+        Err(Ok(docforum_escrow::Error::AllowanceExhausted))
+    );
+    assert_eq!(client.get_schedule(&schedule_id).periods_funded, 1);
+}
+
+#[test]
+fn fund_next_needs_no_signature_from_keeper_or_payer() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    env.set_auths(&[]);
+    env.ledger().set_timestamp(FIRST_DUE);
+
+    // The keeper is whoever calls; the payer signed nothing for this call.
+    // The allowance is the authorization.
+    assert!(client.try_fund_next(&schedule_id).is_ok());
+    assert_eq!(client.get_schedule(&schedule_id).periods_funded, 1);
+}
+
+#[test]
+fn late_trigger_funds_one_period_at_a_time() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    env.ledger().set_timestamp(FIRST_DUE + 3 * PERIOD);
+
+    assert_eq!(client.fund_next(&schedule_id), 0);
+    let schedule = client.get_schedule(&schedule_id);
+    assert_eq!(schedule.periods_funded, 1);
+    assert_eq!(schedule.next_due, FIRST_DUE + PERIOD);
+
+    // The next period is already due, so it funds immediately — but still
+    // one escrow per call, never several at once.
+    assert_eq!(client.fund_next(&schedule_id), 1);
+    assert_eq!(client.get_schedule(&schedule_id).periods_funded, 2);
+}
+
+#[test]
+fn cancel_stops_future_periods_and_leaves_escrows_alone() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    env.ledger().set_timestamp(FIRST_DUE);
+    let escrow_id = client.fund_next(&schedule_id);
+
+    client.cancel_schedule(&schedule_id, &payer);
+    assert!(client.get_schedule(&schedule_id).cancelled);
+
+    env.ledger().set_timestamp(FIRST_DUE + PERIOD);
+    assert_eq!(
+        client.try_fund_next(&schedule_id),
+        Err(Ok(docforum_escrow::Error::ScheduleCancelled))
+    );
+    assert_eq!(
+        client.try_cancel_schedule(&schedule_id, &payer),
+        Err(Ok(docforum_escrow::Error::ScheduleCancelled))
+    );
+    assert_eq!(client.get_status(&escrow_id), EscrowStatus::Funded);
+}
+
+#[test]
+fn cancel_requires_the_payer() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    let stranger = Address::generate(&env);
+    assert_eq!(
+        client.try_cancel_schedule(&schedule_id, &stranger),
+        Err(Ok(docforum_escrow::Error::Unauthorized))
+    );
+    assert_eq!(
+        client.try_cancel_schedule(&999, &payer),
+        Err(Ok(docforum_escrow::Error::NotFound))
+    );
+    assert!(!client.get_schedule(&schedule_id).cancelled);
+}
+
+#[test]
+fn complete_schedule_rejects_further_funding() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    for period in 0..TOTAL_PERIODS {
+        env.ledger()
+            .set_timestamp(FIRST_DUE + period as u64 * PERIOD);
+        assert_eq!(client.fund_next(&schedule_id), period as u64);
+    }
+    env.ledger()
+        .set_timestamp(FIRST_DUE + TOTAL_PERIODS as u64 * PERIOD);
+    assert_eq!(
+        client.try_fund_next(&schedule_id),
+        Err(Ok(docforum_escrow::Error::ScheduleComplete))
+    );
+    assert_eq!(
+        client.get_schedule(&schedule_id).periods_funded,
+        TOTAL_PERIODS
+    );
+}
+
+#[test]
+fn period_escrow_carries_the_schedules_refund_after() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    // The window is relative: funded at FIRST_DUE, the period escrow's
+    // deadline is FIRST_DUE + window.
+    let window: u64 = 100_000;
+    let schedule_id = client.create_schedule(
+        &payer,
+        &payee,
+        &token_id,
+        &AMOUNT,
+        &String::from_str(&env, "subscription-1"),
+        &releaser,
+        &Some(window),
+        &PERIOD,
+        &TOTAL_PERIODS,
+        &FIRST_DUE,
+    );
+    env.ledger().set_timestamp(FIRST_DUE);
+    let escrow_id = client.fund_next(&schedule_id);
+    assert_eq!(
+        client.get_escrow(&escrow_id).refund_after,
+        Some(FIRST_DUE + window)
+    );
+}
+
+#[test]
+fn fund_next_succeeds_after_first_period_refund_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    // A short refund window: the first period's deadline passes before
+    // the second period is due. With the old absolute deadline, the
+    // second fund_next would have failed with InvalidRefundAfter.
+    let window: u64 = 500;
+    let schedule_id = client.create_schedule(
+        &payer,
+        &payee,
+        &token_id,
+        &AMOUNT,
+        &String::from_str(&env, "subscription-1"),
+        &releaser,
+        &Some(window),
+        &PERIOD,
+        &TOTAL_PERIODS,
+        &FIRST_DUE,
+    );
+    env.ledger().set_timestamp(FIRST_DUE);
+    let first = client.fund_next(&schedule_id);
+    assert_eq!(
+        client.get_escrow(&first).refund_after,
+        Some(FIRST_DUE + window)
+    );
+
+    // Past the first period's refund deadline, the next period still
+    // funds — it gets a fresh deadline of its own.
+    env.ledger().set_timestamp(FIRST_DUE + PERIOD);
+    let second = client.fund_next(&schedule_id);
+    assert_eq!(
+        client.get_escrow(&second).refund_after,
+        Some(FIRST_DUE + PERIOD + window)
+    );
+}
+
+#[test]
+fn fund_next_with_zero_refund_window_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    // A zero window is accepted at creation but can never fund: the
+    // period escrow's deadline would be now, which the creation path
+    // rejects.
+    let schedule_id = client.create_schedule(
+        &payer,
+        &payee,
+        &token_id,
+        &AMOUNT,
+        &String::from_str(&env, "subscription-1"),
+        &releaser,
+        &Some(0),
+        &PERIOD,
+        &TOTAL_PERIODS,
+        &FIRST_DUE,
+    );
+    env.ledger().set_timestamp(FIRST_DUE);
+    assert_eq!(
+        client.try_fund_next(&schedule_id),
+        Err(Ok(docforum_escrow::Error::InvalidRefundAfter))
+    );
+    assert_eq!(client.get_schedule(&schedule_id).periods_funded, 0);
+}
+
+#[test]
+fn fund_next_uses_the_payers_signature_tree() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    env.ledger().set_timestamp(FIRST_DUE);
+    let transfer_from = MockAuthInvoke {
+        contract: &token_id,
+        fn_name: "transfer_from",
+        args: (
+            contract_id.clone(),
+            payer.clone(),
+            contract_id.clone(),
+            AMOUNT,
+        )
+            .into_val(&env),
+        sub_invokes: &[],
+    };
+    let invoke = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "fund_next",
+        args: (schedule_id,).into_val(&env),
+        sub_invokes: &[transfer_from],
+    };
+    env.mock_auths(&[MockAuth {
+        address: &payer,
+        invoke: &invoke,
+    }]);
+
+    assert_eq!(client.fund_next(&schedule_id), 0);
+}
+
+#[test]
+fn schedule_archival_fails_then_restores_and_funds_next_period() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (token_id, token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * 2),
+        &(env.ledger().get().sequence_number + 5_000_000),
+    );
+
+    // The period is longer than the schedule TTL window, so the entry archives
+    // between periods unless a caller restores it.
+    let long_period = (ESCROW_EXTEND_TO as u64 + 100) * 5;
+    let schedule_id = client.create_schedule(
+        &payer,
+        &payee,
+        &token_id,
+        &AMOUNT,
+        &String::from_str(&env, "monthly-subscription"),
+        &releaser,
+        &None,
+        &long_period,
+        &2,
+        &FIRST_DUE,
+    );
+    env.ledger().set_timestamp(FIRST_DUE);
+    let first_escrow = client.fund_next(&schedule_id);
+    assert_eq!(first_escrow, 0);
+
+    // Snapshot the live record, then push the ledger past its live-until.
+    let saved = client.get_schedule(&schedule_id);
+    let seq = env.ledger().sequence();
+    env.ledger()
+        .set_sequence_number(seq + ESCROW_EXTEND_TO + 100);
+    env.ledger().set_timestamp(FIRST_DUE + long_period);
+
+    // Under Soroban protocol 23+, the test host auto-restores an archived
+    // persistent entry when it is read. Remove the entry to model the state
+    // before restoration: reads and funding fail as missing/archived entries do.
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::RecurringSchedule(schedule_id));
+    });
+    assert_eq!(
+        client.try_get_schedule(&schedule_id),
+        Err(Ok(docforum_escrow::Error::NotFound))
+    );
+    assert_eq!(
+        client.try_fund_next(&schedule_id),
+        Err(Ok(docforum_escrow::Error::NotFound))
+    );
+
+    // Restore the archived record the same way the host restores a persistent
+    // entry from its archive: write it back with a fresh TTL.
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::RecurringSchedule(schedule_id), &saved);
+        env.storage().persistent().extend_ttl(
+            &DataKey::RecurringSchedule(schedule_id),
+            ESCROW_EXTEND_TO / 2,
+            ESCROW_EXTEND_TO,
+        );
+    });
+
+    let restored = client.get_schedule(&schedule_id);
+    assert_eq!(restored.periods_funded, 1);
+    assert_eq!(restored.next_due, FIRST_DUE + long_period);
+
+    let second_escrow = client.fund_next(&schedule_id);
+    assert_eq!(second_escrow, 1);
+    let funded = client.get_schedule(&schedule_id);
+    assert_eq!(funded.periods_funded, 2);
+    assert_eq!(funded.next_due, FIRST_DUE + 2 * long_period);
+
+    let period = client.get_escrow(&second_escrow);
+    assert_eq!(period.payer, payer);
+    assert_eq!(period.payee, payee);
+    assert_eq!(period.token, token_id);
+    assert_eq!(period.amount, AMOUNT);
+    assert_eq!(period.status, EscrowStatus::Funded);
+    assert_eq!(token.balance(&contract_id), AMOUNT * 2);
+
+    // NextScheduleId must never be reused after the archive/restore cycle.
+    let next_schedule_id = client.create_schedule(
+        &payer,
+        &payee,
+        &token_id,
+        &AMOUNT,
+        &String::from_str(&env, "next-subscription"),
+        &releaser,
+        &None,
+        &PERIOD,
+        &TOTAL_PERIODS,
+        &(FIRST_DUE + 2 * long_period),
+    );
+    assert_eq!(next_schedule_id, 1);
+    assert_eq!(client.get_schedule(&next_schedule_id).payer, payer);
+}
+
+// --- exact authorization trees (issue #523) -------------------------------
+
+#[test]
+fn create_schedule_records_only_the_payers_exact_tree() {
+    let env = Env::default();
+    env.mock_all_auths(); // fixture minting only
+    let (token_id, token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let condition = String::from_str(&env, "subscription-1");
+
+    let create = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "create_schedule",
+        args: (
+            payer.clone(),
+            payee.clone(),
+            token_id.clone(),
+            AMOUNT,
+            condition.clone(),
+            releaser.clone(),
+            None::<u64>,
+            PERIOD,
+            TOTAL_PERIODS,
+            FIRST_DUE,
+        )
+            .into_val(&env),
+        sub_invokes: &[],
+    };
+    env.mock_auths(&[MockAuth {
+        address: &payer,
+        invoke: &create,
+    }]);
+
+    let schedule_id = client.create_schedule(
+        &payer,
+        &payee,
+        &token_id,
+        &AMOUNT,
+        &condition,
+        &releaser,
+        &None,
+        &PERIOD,
+        &TOTAL_PERIODS,
+        &FIRST_DUE,
+    );
+
+    auth::assert_auth_tree(&env, &payer, &create);
+    assert_eq!(schedule_id, 0);
+    // Creation moves nothing: no nested token call, no balance change.
+    assert_eq!(token.balance(&payer), 1_000);
+    assert_eq!(token.balance(&contract_id), 0);
+}
+
+#[test]
+fn fund_next_records_no_authorization_tree() {
+    let env = Env::default();
+    env.mock_all_auths(); // approve and schedule setup only
+    let (token_id, token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    asset.approve(
+        &payer,
+        &contract_id,
+        &(AMOUNT * TOTAL_PERIODS as i128),
+        &(env.ledger().get().sequence_number + 100_000),
+    );
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    env.ledger().set_timestamp(FIRST_DUE);
+
+    // The keeper signs nothing and the payer signs nothing here: the
+    // allowance is the authorization, so no auth tree is recorded.
+    env.mock_auths(&[]);
+    let escrow_id = client.fund_next(&schedule_id);
+
+    assert!(env.auths().is_empty());
+    let escrow = client.get_escrow(&escrow_id);
+    assert_eq!(escrow.amount, AMOUNT);
+    assert_eq!(token.balance(&payer), 1_000 - AMOUNT);
+    assert_eq!(token.balance(&contract_id), AMOUNT);
+    assert_eq!(client.get_schedule(&schedule_id).periods_funded, 1);
+}
+
+#[test]
+fn cancel_schedule_records_only_the_payers_exact_tree() {
+    let env = Env::default();
+    env.mock_all_auths(); // fixture setup only
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+
+    let cancel = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "cancel_schedule",
+        args: (schedule_id, payer.clone()).into_val(&env),
+        sub_invokes: &[],
+    };
+    env.mock_auths(&[MockAuth {
+        address: &payer,
+        invoke: &cancel,
+    }]);
+
+    client.cancel_schedule(&schedule_id, &payer);
+
+    auth::assert_auth_tree(&env, &payer, &cancel);
+    assert!(client.get_schedule(&schedule_id).cancelled);
+}
+
+#[test]
+fn cancel_schedule_rejects_a_wrong_signer_with_the_exact_tree() {
+    let env = Env::default();
+    env.mock_all_auths(); // fixture setup only
+    let (token_id, _token, asset) = setup(&env);
+    let payer = Address::generate(&env);
+    let payee = Address::generate(&env);
+    let releaser = Address::generate(&env);
+    asset.mint(&payer, &1_000);
+    let contract_id = deploy(&env);
+    let client = EscrowContractClient::new(&env, &contract_id);
+    let schedule_id = create_schedule(&client, &env, &payer, &payee, &token_id, &releaser);
+    let stranger = Address::generate(&env);
+
+    let cancel = MockAuthInvoke {
+        contract: &contract_id,
+        fn_name: "cancel_schedule",
+        args: (schedule_id, payer.clone()).into_val(&env),
+        sub_invokes: &[],
+    };
+    env.mock_auths(&[MockAuth {
+        address: &stranger,
+        invoke: &cancel,
+    }]);
+
+    assert!(matches!(
+        client.try_cancel_schedule(&schedule_id, &payer),
+        Err(Err(soroban_sdk::InvokeError::Abort))
+    ));
+    assert!(!client.get_schedule(&schedule_id).cancelled);
+}

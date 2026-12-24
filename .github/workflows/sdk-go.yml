@@ -1,0 +1,128 @@
+name: Go SDK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'sdk-go/**'
+      - 'contracts/escrow/src/errors.rs'
+      - 'contracts/escrow/src/constants.rs'
+      - 'contract-spec.json'
+      - 'scripts/stellar-cli-version'
+      - 'scripts/deploy-local-integration.sh'
+      - '.github/workflows/sdk-go.yml'
+  pull_request:
+    paths:
+      - 'sdk-go/**'
+      - 'contracts/escrow/src/errors.rs'
+      - 'contracts/escrow/src/constants.rs'
+      - 'contract-spec.json'
+      - 'scripts/stellar-cli-version'
+      - 'scripts/deploy-local-integration.sh'
+      - '.github/workflows/sdk-go.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Go SDK unit tests (offline)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sdk-go/go.mod
+          cache: true
+          cache-dependency-path: sdk-go/go.sum
+
+      - name: gofmt check
+        run: |
+          set -eu
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed for:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      # Pinned to a release, not @latest, so CI stays reproducible. Bump it
+      # deliberately and fix or `//lint:ignore` (with a reason) what it reports.
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.7.0 ./...
+
+      - name: go test (offline)
+        # -race needs cgo, which ubuntu-latest provides. -count=1 bypasses the
+        # test cache so the race detector always actually runs.
+        run: go test -race -count=1 ./...
+
+  integration:
+    name: Go SDK integration (local quickstart)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      stellar:
+        # Quickstart's local mode is an ephemeral single-node network with
+        # Soroban RPC. NETWORK=local is the documented env-var equivalent of
+        # `stellar/quickstart --local`; RPC is exposed at /rpc on port 8000.
+        #
+        # Pinned by digest: the 2026-10-26 `latest` (core/RPC v30) makes the
+        # pinned Stellar CLI's very first simulation (`contract asset deploy
+        # --asset native`) fail with `HostError: Error(Context, InternalError)`
+        # on every PR, before the escrow contract is touched. This digest is
+        # the `latest` that main last passed with (run 39607326690). Bump it
+        # together with scripts/stellar-cli-version.
+        image: stellar/quickstart@sha256:4f8dfd693deba57fddef7f0bc722e4782c2e606c8675e3adc5438cebae249295
+        env:
+          NETWORK: local
+          ENABLE_SOROBAN_RPC: "true"
+        ports:
+          - 8000:8000
+    defaults:
+      run:
+        working-directory: sdk-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sdk-go/go.mod
+          cache: true
+          cache-dependency-path: sdk-go/go.sum
+
+      - name: Install Rust toolchain (wasm target)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: wasm32v1-none
+
+      - name: Cache cargo registry + target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contracts/escrow/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('contracts/escrow/Cargo.lock') }}
+
+      - name: Build escrow contract WASM
+        working-directory: contracts/escrow
+        run: cargo build --target wasm32v1-none --release
+
+      # Shared with the Python integration job: installs the pinned CLI,
+      # waits for RPC health, funds the accounts, deploys the native SAC +
+      # escrow and exports STELLAR_*/ESCROW_* for the tests.
+      - name: Deploy to local quickstart
+        working-directory: .
+        run: bash scripts/deploy-local-integration.sh
+
+      - name: go test (integration)
+        run: go test -tags=integration -v ./...
